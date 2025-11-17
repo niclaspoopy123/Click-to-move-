@@ -1,10 +1,11 @@
 -- =================================================================
 --  Advanced Click-to-Move & Interaction System
---  Version: 4.0 - With Path Line Indicator
+--  Version: 5.0 - Physics-Based Steering Behaviors
 --  Author: GitHub Copilot
 -- =================================================================
--- This script provides a click-to-move system with swipe detection and adds
--- a visual line (Beam) from the player to the clicked destination.
+-- This script provides a physics-based click-to-move system using steering
+-- behaviors (Seek, Arrival, Obstacle Avoidance) for more dynamic and natural
+-- movement, with swipe detection and a visual line indicator.
 --
 -- Place this script in: StarterPlayer > StarterPlayerScripts
 -- =================================================================
@@ -12,15 +13,14 @@
 -- // Services //
 local UserInputService = game:GetService("UserInputService")
 local Players = game:GetService("Players")
-local PathfindingService = game:GetService("PathfindingService")
 local CollectionService = game:GetService("CollectionService")
 local TweenService = game:GetService("TweenService")
 local Debris = game:GetService("Debris")
+local RunService = game:GetService("RunService")
 
 -- // Configuration //
 local CONFIG = {
 	MAX_RAY_DISTANCE = 1000,
-	WAYPOINT_TIMEOUT = 8,
 	INTERACTION_TAG = "Interactable",
 	
 	-- Mobile Gesture Tuning
@@ -31,7 +31,7 @@ local CONFIG = {
 	INDICATOR_ENABLED = true,
 	INDICATOR_COLOR = Color3.fromRGB(170, 255, 0),
 
-	-- Path Line Settings (NEW)
+	-- Path Line Settings
 	LINE_ENABLED = true,
 	LINE_COLOR = ColorSequence.new(Color3.fromRGB(255, 255, 0)), -- The color of the line
 	LINE_WIDTH_START = 0.3,  -- Width at the player
@@ -39,6 +39,16 @@ local CONFIG = {
 	LINE_TEXTURE = "rbxassetid://10484918956", -- A nice-looking texture for the line
 	LINE_FADE_OUT_ON_ARRIVAL = true,
 	LINE_FADE_TIME = 0.5,
+	
+	-- Physics-Based Steering Behavior Settings (NEW)
+	MAX_SPEED = 16,              -- Maximum movement speed
+	MAX_FORCE = 50,              -- Maximum steering force
+	ARRIVAL_RADIUS = 10,         -- Distance at which to start slowing down
+	STOP_RADIUS = 2,             -- Distance at which to stop completely
+	OBSTACLE_DETECTION_DISTANCE = 8, -- How far ahead to check for obstacles
+	OBSTACLE_AVOIDANCE_FORCE = 30,   -- Force applied to avoid obstacles
+	RAY_COUNT = 5,               -- Number of rays to cast for obstacle detection
+	RAY_SPREAD_ANGLE = 60,       -- Angle spread for obstacle detection rays (degrees)
 }
 
 -- // Player & State Variables //
@@ -47,13 +57,180 @@ local character = player.Character or player.CharacterAdded:Wait()
 local humanoid = character:WaitForChild("Humanoid")
 local rootPart = character:WaitForChild("HumanoidRootPart")
 
-local currentPathCoroutine
+local currentTargetPosition = nil
+local steeringConnection = nil
 local currentPathLine = nil -- To hold the current visual line and its parts
 local activeTouches = {}
+
+-- Physics body setup (for force-based movement)
+local bodyVelocity = Instance.new("BodyVelocity")
+bodyVelocity.MaxForce = Vector3.new(0, 0, 0) -- Initially disabled
+bodyVelocity.Velocity = Vector3.new(0, 0, 0)
+bodyVelocity.Parent = rootPart
 
 --=================================================================
 --  CORE FUNCTIONS
 --=================================================================
+
+--[[
+	Clamps a Vector3 to a maximum magnitude.
+]]
+local function clampVector(vector, maxMagnitude)
+	if vector.Magnitude > maxMagnitude then
+		return vector.Unit * maxMagnitude
+	end
+	return vector
+end
+
+--[[
+	SEEK BEHAVIOR: Calculate steering force towards target position.
+	Returns a force vector that steers the character towards the target.
+]]
+local function calculateSeekForce(currentPosition, targetPosition, currentVelocity)
+	local desired = (targetPosition - currentPosition).Unit * CONFIG.MAX_SPEED
+	local steering = desired - currentVelocity
+	return clampVector(steering, CONFIG.MAX_FORCE)
+end
+
+--[[
+	ARRIVAL BEHAVIOR: Calculate steering force with arrival (slowing down).
+	The character slows down as it approaches the target for a smooth stop.
+]]
+local function calculateArrivalForce(currentPosition, targetPosition, currentVelocity)
+	local toTarget = targetPosition - currentPosition
+	local distance = toTarget.Magnitude
+	
+	-- If we're within the stop radius, return a force to stop
+	if distance < CONFIG.STOP_RADIUS then
+		return -currentVelocity * 2 -- Apply braking force
+	end
+	
+	-- Calculate desired velocity based on distance
+	local desiredSpeed = CONFIG.MAX_SPEED
+	if distance < CONFIG.ARRIVAL_RADIUS then
+		-- Slow down proportionally as we approach the target
+		desiredSpeed = CONFIG.MAX_SPEED * (distance / CONFIG.ARRIVAL_RADIUS)
+	end
+	
+	local desired = toTarget.Unit * desiredSpeed
+	local steering = desired - currentVelocity
+	return clampVector(steering, CONFIG.MAX_FORCE)
+end
+
+--[[
+	OBSTACLE AVOIDANCE: Cast multiple rays ahead to detect obstacles.
+	Returns an avoidance force vector to steer around obstacles.
+]]
+local function calculateObstacleAvoidanceForce(currentPosition, currentVelocity)
+	if currentVelocity.Magnitude < 0.1 then
+		return Vector3.new(0, 0, 0) -- Not moving, no avoidance needed
+	end
+	
+	local forward = currentVelocity.Unit
+	local avoidanceForce = Vector3.new(0, 0, 0)
+	
+	-- Setup raycast parameters
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterDescendantsInstances = {character}
+	raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+	
+	-- Cast multiple rays in a cone ahead of the character
+	for i = 0, CONFIG.RAY_COUNT - 1 do
+		local angleOffset = 0
+		if CONFIG.RAY_COUNT > 1 then
+			-- Spread rays in a cone
+			angleOffset = math.rad(CONFIG.RAY_SPREAD_ANGLE) * ((i / (CONFIG.RAY_COUNT - 1)) - 0.5)
+		end
+		
+		-- Rotate the forward vector by the angle offset (around Y axis)
+		local cosAngle = math.cos(angleOffset)
+		local sinAngle = math.sin(angleOffset)
+		local rayDirection = Vector3.new(
+			forward.X * cosAngle - forward.Z * sinAngle,
+			forward.Y,
+			forward.X * sinAngle + forward.Z * cosAngle
+		)
+		
+		-- Cast the ray
+		local rayOrigin = currentPosition + Vector3.new(0, 2, 0) -- Slightly above ground
+		local rayEnd = rayOrigin + rayDirection * CONFIG.OBSTACLE_DETECTION_DISTANCE
+		local result = workspace:Raycast(rayOrigin, rayDirection * CONFIG.OBSTACLE_DETECTION_DISTANCE, raycastParams)
+		
+		if result then
+			-- Obstacle detected, calculate avoidance force
+			local hitDistance = (result.Position - rayOrigin).Magnitude
+			-- Stronger avoidance for closer obstacles
+			local avoidanceStrength = (1 - (hitDistance / CONFIG.OBSTACLE_DETECTION_DISTANCE)) * CONFIG.OBSTACLE_AVOIDANCE_FORCE
+			
+			-- Calculate perpendicular avoidance direction
+			local toObstacle = (result.Position - currentPosition)
+			local perpendicular = Vector3.new(-toObstacle.Z, 0, toObstacle.X).Unit
+			
+			-- Apply avoidance force away from obstacle
+			avoidanceForce = avoidanceForce + perpendicular * avoidanceStrength
+		end
+	end
+	
+	return avoidanceForce
+end
+
+--[[
+	Main steering update function - combines all steering behaviors.
+]]
+local function updateSteering()
+	if not currentTargetPosition then return end
+	
+	local currentPosition = rootPart.Position
+	local currentVelocity = rootPart.AssemblyLinearVelocity
+	
+	-- Calculate distance to target
+	local toTarget = currentTargetPosition - currentPosition
+	local distance = Vector3.new(toTarget.X, 0, toTarget.Z).Magnitude -- Ignore Y for distance check
+	
+	-- Check if we've reached the target
+	if distance < CONFIG.STOP_RADIUS then
+		-- Stop movement
+		bodyVelocity.MaxForce = Vector3.new(0, 0, 0)
+		bodyVelocity.Velocity = Vector3.new(0, 0, 0)
+		currentTargetPosition = nil
+		destroyPathLine(CONFIG.LINE_FADE_OUT_ON_ARRIVAL)
+		
+		-- Disconnect steering update
+		if steeringConnection then
+			steeringConnection:Disconnect()
+			steeringConnection = nil
+		end
+		return
+	end
+	
+	-- Calculate steering forces (only in XZ plane, preserve Y)
+	local currentPos2D = Vector3.new(currentPosition.X, 0, currentPosition.Z)
+	local targetPos2D = Vector3.new(currentTargetPosition.X, 0, currentTargetPosition.Z)
+	local velocity2D = Vector3.new(currentVelocity.X, 0, currentVelocity.Z)
+	
+	-- Combine behaviors: Arrival (includes seeking) + Obstacle Avoidance
+	local arrivalForce = calculateArrivalForce(currentPos2D, targetPos2D, velocity2D)
+	local avoidanceForce = calculateObstacleAvoidanceForce(currentPos2D, velocity2D)
+	
+	-- Combine forces (avoidance has priority when obstacles are near)
+	local totalForce = arrivalForce + avoidanceForce
+	totalForce = clampVector(totalForce, CONFIG.MAX_FORCE)
+	
+	-- Calculate new velocity
+	local newVelocity = velocity2D + totalForce * 0.1 -- Scale by delta time approximation
+	newVelocity = clampVector(newVelocity, CONFIG.MAX_SPEED)
+	
+	-- Apply velocity (only in XZ plane, let physics handle Y)
+	bodyVelocity.Velocity = Vector3.new(newVelocity.X, bodyVelocity.Velocity.Y, newVelocity.Z)
+	bodyVelocity.MaxForce = Vector3.new(50000, 0, 50000) -- Strong force in XZ, no force in Y
+	
+	-- Update humanoid to face movement direction
+	if newVelocity.Magnitude > 0.5 then
+		humanoid.AutoRotate = false
+		local lookDirection = newVelocity.Unit
+		rootPart.CFrame = CFrame.new(rootPart.Position, rootPart.Position + lookDirection)
+	end
+end
 
 --[[
 	Destroys the current path line, with an optional fade-out.
@@ -150,49 +327,37 @@ end
 ]]
 local function handleInteraction(targetPart)
 	print(player.Name .. " interacted with: " .. targetPart.Name)
+	
+	-- Stop movement
+	currentTargetPosition = nil
+	bodyVelocity.MaxForce = Vector3.new(0, 0, 0)
+	bodyVelocity.Velocity = Vector3.new(0, 0, 0)
+	
+	if steeringConnection then
+		steeringConnection:Disconnect()
+		steeringConnection = nil
+	end
+	
 	destroyPathLine(false) -- Destroy line if we interact with something
 end
 
 --[[
-	Calculates and follows the path.
+	Starts physics-based navigation to the destination using steering behaviors.
 ]]
 local function navigateTo(destination)
-	local path = PathfindingService:CreatePath()
-	local success, err = pcall(function()
-		path:ComputeAsync(rootPart.Position, destination)
-	end)
-
-	if not success or path.Status ~= Enum.PathStatus.Success then
-		warn("Pathfinding failed:", err or "No valid path found.")
-		destroyPathLine(true) -- Fade out line on failure
-		return
+	-- Set target position
+	currentTargetPosition = destination
+	
+	-- Reset humanoid state
+	humanoid.AutoRotate = false
+	
+	-- Disconnect any existing steering connection
+	if steeringConnection then
+		steeringConnection:Disconnect()
 	end
 	
-	local waypoints = path:GetWaypoints()
-	
-	if #waypoints > 1 then
-		for i, waypoint in ipairs(waypoints) do
-			if i == 1 then continue end
-			
-			humanoid:MoveTo(waypoint.Position)
-			local moved = humanoid.MoveToFinished:Wait(CONFIG.WAYPOINT_TIMEOUT)
-			
-			if not moved then
-				print("Path interrupted or character stuck.")
-				humanoid:MoveTo(humanoid.Parent.PrimaryPart.Position)
-				destroyPathLine(false) -- Instantly destroy line on interruption
-				break
-			end
-		end
-	else
-		-- Direct move for very short paths
-		humanoid:MoveTo(destination)
-		humanoid.MoveToFinished:Wait(CONFIG.WAYPOINT_TIMEOUT)
-	end
-	
-	-- Path finished, fade out the line
-	destroyPathLine(CONFIG.LINE_FADE_OUT_ON_ARRIVAL)
-	currentPathCoroutine = nil
+	-- Connect to RunService for smooth physics updates
+	steeringConnection = RunService.Heartbeat:Connect(updateSteering)
 end
 
 --[[
@@ -214,14 +379,14 @@ local function processClick(inputPosition)
 	if CollectionService:HasTag(targetPart, CONFIG.INTERACTION_TAG) then
 		handleInteraction(targetPart)
 	else
-		if currentPathCoroutine and coroutine.status(currentPathCoroutine) ~= "dead" then
-			coroutine.close(currentPathCoroutine)
+		-- Stop any existing movement
+		if steeringConnection then
+			steeringConnection:Disconnect()
+			steeringConnection = nil
 		end
 		
 		createPathLine(targetPosition) -- Create the new line
-		
-		currentPathCoroutine = coroutine.create(navigateTo)
-		coroutine.resume(currentPathCoroutine, targetPosition)
+		navigateTo(targetPosition) -- Start physics-based navigation
 	end
 end
 
@@ -259,7 +424,7 @@ local function onInputEnded(input, gameProcessedEvent)
 	end
 end
 
-print("Advanced Click-to-Move System (v4.0) Initialized for " .. player.Name)
+print("Advanced Click-to-Move System (v5.0 - Physics-Based Steering) Initialized for " .. player.Name)
 UserInputService.InputBegan:Connect(onInputBegan)
 UserInputService.InputEnded:Connect(onInputEnded)
 
@@ -270,8 +435,11 @@ UserInputService.InputCancelled:Connect(function(input)
 end)
 
 humanoid.Died:Connect(function()
-	if currentPathCoroutine and coroutine.status(currentPathCoroutine) ~= "dead" then
-		coroutine.close(currentPathCoroutine)
+	if steeringConnection then
+		steeringConnection:Disconnect()
+		steeringConnection = nil
 	end
+	currentTargetPosition = nil
+	bodyVelocity.MaxForce = Vector3.new(0, 0, 0)
 	destroyPathLine(false) -- Destroy line on death
 end)
